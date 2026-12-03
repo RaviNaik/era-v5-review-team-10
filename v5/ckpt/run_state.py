@@ -4,11 +4,13 @@ WHAT THE LIBRARY SAVES: model + optimizer tensors through DCP, RNG, and the load
 learning rates (LRPeaks, the resume bug of arch doc section 6) and the step counter. RunState is the object put in the loader slot: its state_dict holds {"loader": ..., "lr_peaks": ...}, so both
 travel in extra_rank<r>.json and in the manifest comparison, outside DCP's optimizer machinery. The two optimizers (Muon, AdamW) are passed to DCP as a LIST (get_state_dict accepts it).
 SECOND FINDING OF section 6: the library restore checks verify tensors and a digest of scalars it can see in the DCP state dict, but a hyperparameter held anywhere else (a custom group key, a Muon option) is
-blind to it. `scalar_gate` below compares EVERY non-tensor value of every param group (lr, betas, eps, weight decay, momentum, nesterov, ns options, name) before and after a restore.
+blind to it. `scalar_gate` below compares EVERY value of every param group except `params` (lr, betas, eps, weight decay, momentum, nesterov, ns options, name) before and after a restore; tensor values are compared as plain numbers.
 SIGTERM: `install_sigterm` sets a flag the training loop polls; the loop saves at the next step boundary and exits with EXIT_RETRY (75) so Slurm/the queue requeues it.
 """
 from __future__ import annotations
 
+import copy
+import math
 import signal
 from typing import Optional
 
@@ -25,8 +27,16 @@ class RunState:
         return {"loader": self.loader.state_dict(), "lr_peaks": self.peaks.state_dict()}
 
     def load_state_dict(self, st: dict) -> None:
+        missing = [k for k in ("loader", "lr_peaks") if k not in st]
+        if missing:
+            raise KeyError(f"RunState state is missing {missing}")   # checked first: nothing is loaded from a partial state
+        before = copy.deepcopy(self.loader.state_dict())   # a copy: a loader may hand out its live dict and load in place
         self.loader.load_state_dict(st["loader"])            # raises ValueError on another manifest (the library turns it into DataManifestError)
-        self.peaks.load_state_dict(st["lr_peaks"], config_peaks=self.config_peaks)
+        try:
+            self.peaks.load_state_dict(st["lr_peaks"], config_peaks=self.config_peaks)
+        except Exception:
+            self.loader.load_state_dict(before)              # the peaks refused: put the loader back, so a failed restore changes nothing
+            raise
 
     def next_batch_id(self):
         return self.loader.next_batch_id()
@@ -43,12 +53,34 @@ def optimizer_list(opt) -> list:
     return [o for _, o in opt.named]
 
 
+def _snap(v):
+    """A copy of one group value: tuples and lists become lists at any depth, dicts are copied, tensors become plain numbers."""
+    if isinstance(v, torch.Tensor):
+        return v.detach().cpu().tolist()
+    if isinstance(v, (tuple, list)):
+        return [_snap(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _snap(x) for k, x in v.items()}
+    return v
+
+
+def _same(a, b) -> bool:
+    """Equality for snapshot values: NaN equals NaN, and a list equals a tuple with the same items (a restore may change one into the other)."""
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return a == b
+
+
 def group_scalars(opt) -> list:
-    """Every non-tensor value of every param group, in order (the scalar-restore gate compares these)."""
+    """Every value of every param group except `params`, in order, as a copy (the scalar-restore gate compares these)."""
     out = []
     for o in optimizer_list(opt):
         for pg in o.param_groups:
-            out.append({k: (list(v) if isinstance(v, tuple) else v) for k, v in pg.items() if k != "params"})
+            out.append({k: _snap(v) for k, v in pg.items() if k != "params"})
     return out
 
 
@@ -59,7 +91,7 @@ def scalar_gate(before: list, after: list) -> list:
         return [f"group count {len(before)} vs {len(after)}"]
     for i, (a, b) in enumerate(zip(before, after)):
         for k in sorted(set(a) | set(b)):
-            if a.get(k, "<missing>") != b.get(k, "<missing>"):
+            if not _same(a.get(k, "<missing>"), b.get(k, "<missing>")):
                 problems.append(f"group {a.get('name', i)} key {k}: saved {a.get(k, '<missing>')} restored {b.get(k, '<missing>')}")
     return problems
 
