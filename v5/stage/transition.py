@@ -55,10 +55,10 @@ def upcycle(old: V5Model, rows, lens, moe: MoEConfig, epsilon: float = 0.1, pert
     for i, (bo, bn) in enumerate(zip(old.blocks, new.blocks)):
         f = bo.mlp_block.sublayer.ffn; m = bn.mlp_block.sublayer.ffn
         upcycle_ffn_to_moe(m, f.gate_proj.weight, f.up_proj.weight, f.down_proj.weight, layer=i, epsilon=epsilon, perturb_rel=perturb_rel, seed=seed)
-        with torch.no_grad():    # shared and routed weights take the dtype of the dense projection they come from; the router (new) keeps its own
-            for names, w in ((("shared_gate",), f.gate_proj.weight), (("shared_up",), f.up_proj.weight), (("shared_down",), f.down_proj.weight)):
-                for a in names: getattr(m, a).weight.data = getattr(m, a).weight.data.to(w.dtype)
-            m.W_gate.data = m.W_gate.data.to(f.gate_proj.weight.dtype); m.W_up.data = m.W_up.data.to(f.up_proj.weight.dtype); m.W_down.data = m.W_down.data.to(f.down_proj.weight.dtype)
+        with torch.no_grad():    # shared and routed weights take the dtype of the dense projection they come from; the router (new-only) keeps its own
+            for w, dense_w in ((m.shared_gate.weight, f.gate_proj.weight), (m.W_gate, f.gate_proj.weight), (m.shared_up.weight, f.up_proj.weight), (m.W_up, f.up_proj.weight),
+                               (m.shared_down.weight, f.down_proj.weight), (m.W_down, f.down_proj.weight)):
+                w.data = w.data.to(dense_w.dtype)
     new_only = [n for n, _ in new.named_parameters() if n not in src]
     return new, {"kind": "upcycle", "copied": src, "new": new_only, "epsilon": epsilon, "perturb_rel": perturb_rel, "seed": seed}
 
