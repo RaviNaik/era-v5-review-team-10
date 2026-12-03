@@ -117,3 +117,20 @@ def test_ignore_skips_scheduler_bookkeeping_keys_only():
     assert len(R.scalar_gate(saved, restored)) == 1                     # by default the missing key is reported
     assert R.scalar_gate(saved, restored, ignore=("initial_lr",)) == []
     assert len(R.scalar_gate(saved, [{"name": "adamw", "lr": 1e-4}], ignore=("initial_lr",))) == 1   # a real change is still seen
+
+
+def test_exit_retry_is_defined_as_the_documented_75():
+    assert R.EXIT_RETRY == 75 and "EXIT_RETRY (75)" in R.__doc__
+
+
+def test_install_sigterm_keeps_the_old_handler_and_restore_puts_it_back():
+    old = signal.getsignal(signal.SIGTERM)
+    marker = lambda s, f: None
+    signal.signal(signal.SIGTERM, marker)
+    try:
+        f = R.install_sigterm(); assert f.previous is marker and signal.getsignal(signal.SIGTERM) == f._handler
+        f.restore(); assert signal.getsignal(signal.SIGTERM) is marker and f.previous is None
+        f.restore()                                                          # a second restore changes nothing
+        assert signal.getsignal(signal.SIGTERM) is marker
+    finally:
+        signal.signal(signal.SIGTERM, old)

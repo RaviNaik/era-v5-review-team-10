@@ -102,9 +102,18 @@ def scalar_gate(before: list, after: list, ignore=()) -> list:
     return problems
 
 
+EXIT_RETRY = 75   # the exit code the module docstring promises: Slurm / the queue requeues a job that leaves with it (EX_TEMPFAIL)
+
+
 class SigtermFlag:
     def __init__(self):
         self.requested = False
+        self.previous = None     # the handler install_sigterm replaced, so it can be put back
+
+    def restore(self) -> None:
+        """Put back the handler that was there before install_sigterm (a test, or a second trainer in the same process)."""
+        if self.previous is not None:
+            signal.signal(signal.SIGTERM, self.previous); self.previous = None
 
     def _handler(self, signum, frame):
         self.requested = True
@@ -112,5 +121,5 @@ class SigtermFlag:
 
 def install_sigterm(flag: Optional[SigtermFlag] = None) -> SigtermFlag:
     flag = flag or SigtermFlag()
-    signal.signal(signal.SIGTERM, flag._handler)
+    flag.previous = signal.signal(signal.SIGTERM, flag._handler)
     return flag
