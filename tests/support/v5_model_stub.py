@@ -46,6 +46,7 @@ class MoEFFN(nn.Module):
         self.W_gate = nn.Parameter(torch.zeros(moe.num_experts, moe.d_hidden, d))
         self.W_up = nn.Parameter(torch.zeros(moe.num_experts, moe.d_hidden, d))
         self.W_down = nn.Parameter(torch.zeros(moe.num_experts, d, moe.d_hidden))
+        self.router = nn.Linear(d, moe.num_experts, bias=False)          # new in the MoE: fp32 by construction, not copied from the dense model
 
 
 class _Sub(nn.Module):
@@ -62,6 +63,7 @@ class Block(nn.Module):
     def __init__(self, cfg: V5Config, idx: int):
         super().__init__()
         self.attn = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.register_buffer("rope_inv_freq", torch.arange(1, 4, dtype=torch.float32))      # a persistent buffer: copied with the model, not an optimizer parameter
         ffn = DenseFFN(cfg.d_model, cfg.d_ff) if cfg.ffn == "dense" else MoEFFN(cfg.d_model, cfg.d_ff, cfg.moe)
         self.mlp_block = _Mlp(ffn)
         if idx in cfg.depth_gate_layers:

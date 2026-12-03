@@ -22,10 +22,11 @@ _DENSE_OF = {"shared_gate": "gate_proj", "shared_up": "up_proj", "shared_down": 
 V4_DEPTH_MAP = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]
 
 
-def _like(new: V5Model, old: V5Model) -> V5Model:
-    """The new model on the old model's device and dtype (a CUDA old model must not give a CPU new model: the upcycle would then mix devices)."""
-    p = next(old.parameters())
-    return new.to(device=p.device, dtype=p.dtype)
+def _on(new: V5Model, old: V5Model) -> V5Model:
+    """The new model on the old model's device (a CUDA old model must not give a CPU new model: the upcycle would then mix devices). The dtype is NOT cast here:
+    a copied tensor takes the dtype of the old tensor it came from (_copy_shared), and a tensor that exists only in the new model (router, id_gate) keeps the dtype
+    its constructor gave it (a fp32 router stays fp32 in a bf16 body)."""
+    return new.to(device=next(old.parameters()).device)
 
 
 def _copy_shared(old: V5Model, new: V5Model, rename) -> Dict[str, str]:
@@ -49,11 +50,15 @@ def upcycle(old: V5Model, rows, lens, moe: MoEConfig, epsilon: float = 0.1, pert
     if old.cfg.ffn != "dense": raise ValueError("upcycle needs a dense model")
     width = old.blocks[0].mlp_block.sublayer.ffn.gate_proj.weight.shape[0]
     if width % moe.d_hidden: raise ValueError(f"the dense FFN width {width} is not a multiple of d_hidden {moe.d_hidden}")
-    new = _like(V5Model(dataclasses.replace(old.cfg, ffn="moe", moe=moe), rows, lens), old)
+    new = _on(V5Model(dataclasses.replace(old.cfg, ffn="moe", moe=moe), rows, lens), old)
     src = _copy_shared(old, new, lambda n: n)
     for i, (bo, bn) in enumerate(zip(old.blocks, new.blocks)):
         f = bo.mlp_block.sublayer.ffn; m = bn.mlp_block.sublayer.ffn
         upcycle_ffn_to_moe(m, f.gate_proj.weight, f.up_proj.weight, f.down_proj.weight, layer=i, epsilon=epsilon, perturb_rel=perturb_rel, seed=seed)
+        with torch.no_grad():    # shared and routed weights take the dtype of the dense projection they come from; the router (new) keeps its own
+            for names, w in ((("shared_gate",), f.gate_proj.weight), (("shared_up",), f.up_proj.weight), (("shared_down",), f.down_proj.weight)):
+                for a in names: getattr(m, a).weight.data = getattr(m, a).weight.data.to(w.dtype)
+            m.W_gate.data = m.W_gate.data.to(f.gate_proj.weight.dtype); m.W_up.data = m.W_up.data.to(f.up_proj.weight.dtype); m.W_down.data = m.W_down.data.to(f.down_proj.weight.dtype)
     new_only = [n for n, _ in new.named_parameters() if n not in src]
     return new, {"kind": "upcycle", "copied": src, "new": new_only, "epsilon": epsilon, "perturb_rel": perturb_rel, "seed": seed}
 
@@ -67,7 +72,7 @@ def grow(old: V5Model, rows, lens, mapping: List[int] = V4_DEPTH_MAP, identity_g
     cfg = dataclasses.replace(old.cfg, pattern="".join(old.cfg.pattern[j] for j in mapping), kegram_layers=tuple(first[j] for j in old.cfg.kegram_layers),
                               depth_gate_layers=tuple(copies) if identity_gate else (),
                               kegram_scale_depth=old.cfg.kegram_scale_depth or len(old.cfg.pattern))     # KE-gram scale stays at the seed depth (harness X26)
-    new = _like(V5Model(cfg, rows, lens), old)
+    new = _on(V5Model(cfg, rows, lens), old)
     def rename(n):
         if n.startswith("blocks."):
             k, rest = n.split(".", 2)[1:]; return f"blocks.{mapping[int(k)]}.{rest}"
@@ -76,7 +81,8 @@ def grow(old: V5Model, rows, lens, mapping: List[int] = V4_DEPTH_MAP, identity_g
     new_names = [n for n, _ in new.named_parameters()]
     missing = [n for n in new_names if n not in src and not n.endswith(".id_gate")]
     if missing: raise RuntimeError(f"depth growth left parameters uncopied: {missing[:5]}")
-    copied_from_copy = {n: o for n, o in src.items() if n.startswith("blocks.") and int(n.split(".")[1]) in copies}
+    params = set(new_names)     # buffers (rope_inv_freq, router_bias) are copied with the model but are not optimizer parameters: they stay out of info["new"]
+    copied_from_copy = {n: o for n, o in src.items() if n in params and n.startswith("blocks.") and int(n.split(".")[1]) in copies}
     return new, {"kind": "grow", "mapping": list(mapping), "copies": copies, "identity_gate": identity_gate, "copied": src,
                  "new": [n for n in new_names if n.endswith(".id_gate")] + list(copied_from_copy)}
 

@@ -168,3 +168,38 @@ def test_the_new_model_is_built_on_the_old_models_device():
     assert all(p.device.type == "meta" for p in new.parameters())               # a CPU new model would be the bug
     grown, _ = T.grow(old, None, None)
     assert all(p.device.type == "meta" for p in grown.parameters())
+
+
+def test_growth_info_new_lists_parameters_only_not_buffers():
+    old = dense(); new, info = T.grow(old, None, None)
+    params = {n for n, _ in new.named_parameters()}
+    assert info["new"] and set(info["new"]) <= params                              # rope_inv_freq (a buffer) was counted before the fix
+    assert not any(n.endswith("rope_inv_freq") for n in info["new"])
+    assert "blocks.8.rope_inv_freq" in info["copied"]                                 # but the buffer is still copied with the model
+    no = torch.optim.AdamW(new.parameters()); oo = stepped(old, torch.optim.AdamW)
+    assert T.carry_optimizer(old, [oo], new, [no], info, "copy")["new_params"] == len(info["new"])
+
+
+def test_a_new_only_router_keeps_its_own_dtype_while_copied_weights_keep_theirs():
+    old = dense().to(torch.bfloat16)
+    new, _ = T.upcycle(old, None, None, MoEConfig(), epsilon=0.1)
+    m = new.blocks[0].mlp_block.sublayer.ffn
+    assert m.router.weight.dtype == torch.float32                                       # built fp32, not demoted to the body's bf16
+    assert m.shared_gate.weight.dtype == torch.bfloat16 and m.W_down.dtype == torch.bfloat16 and new.blocks[0].attn.weight.dtype == torch.bfloat16
+
+
+def test_an_optimizer_with_no_state_yet_carries_nothing_and_does_not_fail():
+    old = dense(); oo = torch.optim.AdamW(old.parameters())                      # never stepped: empty state
+    new, info = T.grow(old, None, None)
+    res = T.carry_optimizer(old, [oo], new, [torch.optim.AdamW(new.parameters())], info, "copy")
+    assert res["carried_unchanged"] == 0 and res["copied_to_new"] == 0
+    up, uinfo = T.upcycle(old, None, None, MoEConfig(), epsilon=0.1)
+    res = T.carry_optimizer(old, [oo], up, [torch.optim.AdamW(up.parameters())], uinfo, "copy")
+    assert res["copied_to_new"] == 0 and res["unowned"] == 0
+
+
+def test_a_one_block_model_grows_by_copying_its_only_block():
+    old = dense(pattern="A", kegram_layers=(0,)); new, info = T.grow(old, None, None, mapping=[0, 0])
+    assert len(new.blocks) == 2 and info["copies"] == [1]
+    for (n1, p1), (n2, p2) in zip(new.blocks[1].named_parameters(), old.blocks[0].named_parameters()):
+        assert n1 == n2 and torch.equal(p1, p2) and p1 is not p2
