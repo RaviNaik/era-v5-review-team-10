@@ -1,5 +1,5 @@
 """Gate for v5/ckpt/run_state.py (RunState passthrough, scalar_gate, SIGTERM flag). CPU. Run: PYTHONPATH=. python -m pytest -q tests/gates/test_run_state.py"""
-import os, signal, sys
+import json, os, signal, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from v5.ckpt import run_state as R
 
@@ -71,7 +71,7 @@ def test_group_scalars_is_a_copy_not_a_reference():
     opt = FakeOpt({"name": "g", "milestones": [1, 2], "lr": lr})
     snap = R.group_scalars(opt)
     opt.groups[0]["milestones"].append(99); lr.fill_(0.5)
-    assert snap[0]["milestones"] == [1, 2] and abs(snap[0]["lr"] - 1e-3) < 1e-9
+    assert snap[0]["milestones"] == [1, 2] and abs(snap[0]["lr"]["tensor"] - 1e-3) < 1e-9
     assert len(R.scalar_gate(snap, R.group_scalars(opt))) == 2  # both later changes are visible to the gate
 
 
@@ -145,3 +145,68 @@ def test_a_second_install_with_the_same_flag_keeps_the_first_previous_handler():
         f.restore(); assert signal.getsignal(signal.SIGTERM) is marker
     finally:
         signal.signal(signal.SIGTERM, old)
+
+
+def test_a_bool_turning_into_an_int_is_a_change():
+    saved, restored = [{"name": "g", "nesterov": True}], [{"name": "g", "nesterov": 1}]
+    assert len(R.scalar_gate(saved, restored)) == 1 and len(R.scalar_gate(restored, saved)) == 1
+    assert R.scalar_gate(saved, [{"name": "g", "nesterov": True}]) == []
+    assert R.scalar_gate([{"name": "g", "n": 1}], [{"name": "g", "n": 1.0}]) == []      # int against float of the same value is still equal
+
+
+def test_a_missing_key_is_not_the_string_missing():
+    assert len(R.scalar_gate([{"name": "g", "tag": "<missing>"}], [{"name": "g"}])) == 1
+    assert len(R.scalar_gate([{"name": "g"}], [{"name": "g", "tag": "<missing>"}])) == 1
+    assert R.scalar_gate([{"name": "g", "tag": "<missing>"}], [{"name": "g", "tag": "<missing>"}]) == []
+
+
+def test_a_tensor_lr_dtype_change_is_seen_by_the_gate():
+    import torch
+    saved = R.group_scalars(FakeOpt({"name": "g", "lr": torch.tensor(0.5, dtype=torch.float32)}))
+    same = R.group_scalars(FakeOpt({"name": "g", "lr": torch.tensor(0.5, dtype=torch.float32)}))
+    narrow = R.group_scalars(FakeOpt({"name": "g", "lr": torch.tensor(0.5, dtype=torch.bfloat16)}))
+    assert R.scalar_gate(saved, same) == [] and len(R.scalar_gate(saved, narrow)) == 1
+    assert json.loads(json.dumps(saved)) == saved                                        # the snapshot is plain JSON
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CHILD_ENV = dict(os.environ, PYTHONPATH=ROOT, PYTHONDONTWRITEBYTECODE="1")
+
+
+def _run_child(code, *args, **kw):
+    return subprocess.Popen([sys.executable, "-I", "-c", code, *args], env=CHILD_ENV, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+
+
+def test_a_second_process_stops_on_sigterm_with_exit_retry():
+    code = ("import sys, time\nsys.path.insert(0, sys.argv[1])\nfrom v5.ckpt import run_state as R\n"
+            "f = R.install_sigterm(); print('ready', flush=True)\n"
+            "t0 = time.time()\nwhile not f.requested and time.time() - t0 < 30: time.sleep(0.05)\n"
+            "sys.exit(R.EXIT_RETRY if f.requested else 1)\n")
+    p = _run_child(code, ROOT)
+    try:
+        assert p.stdout.readline().strip() == "ready"
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=30) == 75
+    finally:
+        if p.poll() is None: p.kill()
+
+
+def test_run_state_saved_in_one_process_loads_in_another(tmp_path):
+    code = ("import json, sys\nsys.path.insert(0, sys.argv[1])\nfrom v5.ckpt import run_state as R\n"
+            "class L:\n  def __init__(s): s.n = 0\n  def state_dict(s): return {'n': s.n}\n  def load_state_dict(s, d): s.n = d['n']\n"
+            "class P:\n  def __init__(s): s.v = {'lr': 1.0}\n  def state_dict(s): return dict(s.v)\n  def load_state_dict(s, d, config_peaks=None): s.v = dict(d)\n"
+            "r = R.RunState(L(), P()); r.loader.n = 41; r.peaks.v = {'lr': 0.25}\n"
+            "json.dump(r.state_dict(), open(sys.argv[2], 'w'))\n")
+    out = tmp_path / "state.json"
+    p = _run_child(code, ROOT, str(out)); _, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err
+    rs = R.RunState(FakeLoader(), FakePeaks()); rs.load_state_dict(json.loads(out.read_text()))
+    assert rs.loader.n == 41 and rs.peaks.v == {"lr": 0.25}
+
+
+def test_the_largest_loader_position_survives_the_json_slot():
+    big = 2 ** 63 - 1
+    a = R.RunState(FakeLoader(), FakePeaks()); a.loader.n = big
+    st = json.loads(json.dumps(a.state_dict()))                                         # the library keeps the state in extra_rank<r>.json
+    b = R.RunState(FakeLoader(), FakePeaks()); b.load_state_dict(st)
+    assert b.loader.n == big and isinstance(b.loader.n, int) and b.next_batch_id() == {"position": big}

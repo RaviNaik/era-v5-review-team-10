@@ -54,11 +54,14 @@ def optimizer_list(opt) -> list:
 
 
 def _snap(v):
-    """A copy of one group value: tuples and lists become lists at any depth, dicts are copied, tensors become plain numbers."""
+    """A copy of one group value: tuples and lists become lists at any depth, dicts are copied, a 0-d tensor becomes {"tensor": number, "dtype": ...}, other tensors become lists."""
     if v is None or type(v) in (float, int, str, bool):
         return v
     if isinstance(v, torch.Tensor):
-        return v.detach().cpu().tolist()
+        v = v.detach().cpu()
+        if v.dim() == 0:
+            return {"tensor": v.item(), "dtype": str(v.dtype)}    # a 0-d tensor lr keeps its dtype: fp32 -> bf16 changes the rate a step uses
+        return v.tolist()
     if isinstance(v, (tuple, list)):
         return [_snap(x) for x in v]
     if isinstance(v, dict):
@@ -68,7 +71,9 @@ def _snap(v):
 
 def _same(a, b) -> bool:
     """Equality for snapshot values: NaN equals NaN, and a list equals a tuple with the same items (a restore may change one into the other)."""
-    if type(a) in (int, str, bool) or a is None:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b          # True is not 1: a bool turning into an int is a change (Python says True == 1)
+    if type(a) in (int, str) or a is None:
         return a == b
     if isinstance(a, float):
         return a == b or (isinstance(b, float) and math.isnan(a) and math.isnan(b))
@@ -77,6 +82,9 @@ def _same(a, b) -> bool:
     if isinstance(a, dict) and isinstance(b, dict):
         return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
     return a == b
+
+
+_MISSING = object()   # a key absent on one side; never equal to any real value, including the string "<missing>"
 
 
 def group_scalars(opt) -> list:
@@ -97,8 +105,8 @@ def scalar_gate(before: list, after: list, ignore=()) -> list:
         return [f"group count {len(before)} vs {len(after)}"]
     for i, (a, b) in enumerate(zip(before, after)):
         for k in sorted((set(a) | set(b)) - set(ignore)):
-            if not _same(a.get(k, "<missing>"), b.get(k, "<missing>")):
-                problems.append(f"group {a.get('name', i)} key {k}: saved {a.get(k, '<missing>')} restored {b.get(k, '<missing>')}")
+            if not _same(a.get(k, _MISSING), b.get(k, _MISSING)):
+                problems.append(f"group {a.get('name', i)} key {k}: saved {a[k] if k in a else '<missing>'} restored {b[k] if k in b else '<missing>'}")
     return problems
 
 
