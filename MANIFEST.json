@@ -1,0 +1,55 @@
+{
+ "team": "team10-post-training",
+ "files": [
+  {
+   "file": "v5/stage/transition.py",
+   "lines": 111,
+   "sha256": "e3062e048d10f0cc90efc771f537e87fff98609930a50daf7c8c3e127aa19504",
+   "rewritten": true,
+   "kind": "module"
+  },
+  {
+   "file": "v5/ckpt/run_state.py",
+   "lines": 79,
+   "sha256": "e62f084f296eba930bba49626b83e1b1a040e39cbaf0902aed25ba9660eb6035",
+   "rewritten": false,
+   "kind": "module"
+  },
+  {
+   "file": "v5/__init__.py",
+   "lines": 1,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "rewritten": false,
+   "kind": "helper"
+  },
+  {
+   "file": "v5/ckpt/__init__.py",
+   "lines": 1,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "rewritten": false,
+   "kind": "helper"
+  },
+  {
+   "file": "v5/stage/__init__.py",
+   "lines": 1,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "rewritten": false,
+   "kind": "helper"
+  },
+  {
+   "file": "tests/gates/test_run_state.py",
+   "lines": 44,
+   "sha256": "577a58853c89a433ac4e7c719f0ab0c69e389fe92818d655d37ed2dc80200297",
+   "rewritten": false,
+   "kind": "test"
+  },
+  {
+   "file": "README.md",
+   "lines": 40,
+   "sha256": "5b8d9d928dcff21626c410dd4a73ff7251b03c0526eaa78dc76cc69ef05c3f1e",
+   "rewritten": false,
+   "kind": "readme"
+  }
+ ],
+ "missing": []
+}
