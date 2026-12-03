@@ -131,3 +131,40 @@ def test_upcycle_routed_momentum_keeps_the_dtype_of_the_dense_state():
     T.carry_optimizer(old, [oo], new, [no], info, "copy")
     m = new.blocks[0].mlp_block.sublayer.ffn
     assert no.state[m.shared_gate.weight]["buf"].dtype == torch.float32 and no.state[m.W_gate]["buf"].dtype == torch.float32
+
+
+def shape_routed(model):
+    """TSAI's rule: 2-D weights to the Muon-like optimizer, everything else (1-D norms, 3-D stacked experts) to AdamW."""
+    ps = [p for p in model.parameters() if p.requires_grad]
+    return [BufOpt([p for p in ps if p.dim() == 2]), torch.optim.AdamW([p for p in ps if p.dim() != 2])]
+
+
+def test_upcycle_does_not_put_a_muon_buffer_into_adamw_state():
+    old = dense(); oo = shape_routed(old)
+    for p in old.parameters(): p.grad = torch.randn_like(p)
+    for o in oo: o.step()
+    new, info = T.upcycle(old, None, None, MoEConfig(), epsilon=0.1); no = shape_routed(new)
+    res = T.carry_optimizer(old, oo, new, no, info, "copy")
+    assert res["skipped_other_optimizer"] == 3 * len(old.blocks)               # W_gate, W_up, W_down of every block: AdamW owns them now
+    for p in new.parameters(): p.grad = torch.randn_like(p)
+    for o in no: o.step()                                                          # raised KeyError: 'exp_avg' before the fix
+    m = new.blocks[0].mlp_block.sublayer.ffn
+    assert "exp_avg" in no[1].state[m.W_gate]
+
+
+def test_carry_keeps_state_whose_owner_class_did_not_change():
+    old = dense(); oo = shape_routed(old)
+    for p in old.parameters(): p.grad = torch.randn_like(p)
+    for o in oo: o.step()
+    new, info = T.grow(old, None, None); no = shape_routed(new)
+    res = T.carry_optimizer(old, oo, new, no, info, "copy")
+    assert res["skipped_other_optimizer"] == 0 and res["unowned"] == 0
+
+
+def test_the_new_model_is_built_on_the_old_models_device():
+    with torch.device("meta"):
+        old = V5Model(V5Config())
+    new, _ = T.upcycle(old, None, None, MoEConfig(), epsilon=0.1)
+    assert all(p.device.type == "meta" for p in new.parameters())               # a CPU new model would be the bug
+    grown, _ = T.grow(old, None, None)
+    assert all(p.device.type == "meta" for p in grown.parameters())

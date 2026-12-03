@@ -21,6 +21,12 @@ from v5.model.init import upcycle_ffn_to_moe, split_dense_ffn
 V4_DEPTH_MAP = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]
 
 
+def _like(new: V5Model, old: V5Model) -> V5Model:
+    """The new model on the old model's device and dtype (a CUDA old model must not give a CPU new model: the upcycle would then mix devices)."""
+    p = next(old.parameters())
+    return new.to(device=p.device, dtype=p.dtype)
+
+
 def _copy_shared(old: V5Model, new: V5Model, rename) -> Dict[str, str]:
     """Copy every new parameter / buffer whose source (rename(name) -> old name or None) exists with the same shape. Returns {new name: old name}."""
     osd = old.state_dict(); src = {}
@@ -42,7 +48,7 @@ def upcycle(old: V5Model, rows, lens, moe: MoEConfig, epsilon: float = 0.1, pert
     if old.cfg.ffn != "dense": raise ValueError("upcycle needs a dense model")
     width = old.blocks[0].mlp_block.sublayer.ffn.gate_proj.weight.shape[0]
     if width % moe.d_hidden: raise ValueError(f"the dense FFN width {width} is not a multiple of d_hidden {moe.d_hidden}")
-    new = V5Model(dataclasses.replace(old.cfg, ffn="moe", moe=moe), rows, lens).to(next(old.parameters()).dtype)
+    new = _like(V5Model(dataclasses.replace(old.cfg, ffn="moe", moe=moe), rows, lens), old)
     src = _copy_shared(old, new, lambda n: n)
     for i, (bo, bn) in enumerate(zip(old.blocks, new.blocks)):
         f = bo.mlp_block.sublayer.ffn; m = bn.mlp_block.sublayer.ffn
@@ -60,7 +66,7 @@ def grow(old: V5Model, rows, lens, mapping: List[int] = V4_DEPTH_MAP, identity_g
     cfg = dataclasses.replace(old.cfg, pattern="".join(old.cfg.pattern[j] for j in mapping), kegram_layers=tuple(first[j] for j in old.cfg.kegram_layers),
                               depth_gate_layers=tuple(copies) if identity_gate else (),
                               kegram_scale_depth=old.cfg.kegram_scale_depth or len(old.cfg.pattern))     # KE-gram scale stays at the seed depth (harness X26)
-    new = V5Model(cfg, rows, lens).to(next(old.parameters()).dtype)
+    new = _like(V5Model(cfg, rows, lens), old)
     def rename(n):
         if n.startswith("blocks."):
             k, rest = n.split(".", 2)[1:]; return f"blocks.{mapping[int(k)]}.{rest}"
@@ -82,35 +88,46 @@ def _opt_state_by_name(model, opts) -> Dict[str, dict]:
     return out
 
 
+def _owner_class_by_name(model, opts) -> Dict[str, type]:
+    ids = {id(p): n for n, p in model.named_parameters()}; out = {}
+    for o in opts:
+        for g in o.param_groups:
+            for p in g["params"]:
+                if id(p) in ids: out[ids[id(p)]] = type(o)
+    return out
+
+
 @torch.no_grad()
 def carry_optimizer(old_model, old_opts, new_model, new_opts, info: dict, mode: str = "copy") -> dict:
     """Puts the old optimizer state into the new optimizers by name. Parameters present in both stages (same name, not a depth COPY) keep their state; NEW parameters get
     a clone of their source's state with mode "copy" and nothing with "reset". Returns counts."""
     if mode not in ("copy", "reset"): raise ValueError("mode copy | reset")
-    old = _opt_state_by_name(old_model, old_opts); pid = {n: p for n, p in new_model.named_parameters()}
-    newset = set(info["new"]); carried = copied = unowned = routed_skipped = 0
+    old = _opt_state_by_name(old_model, old_opts); old_cls = _owner_class_by_name(old_model, old_opts); pid = {n: p for n, p in new_model.named_parameters()}
+    newset = set(info["new"]); carried = copied = unowned = routed_skipped = other_opt = 0
     clone = lambda st, f=None: {k: ((f(v) if f else v.clone()) if torch.is_tensor(v) and v.dim() > 0 else (v.clone() if torch.is_tensor(v) else v)) for k, v in st.items()}
     owner = {}
     for o in new_opts:
         for g in o.param_groups:
             for p in g["params"]: owner[id(p)] = o
-    def put(n, st):
-        nonlocal unowned
+    def put(n, st, src_cls):
+        nonlocal unowned, other_opt
         p = pid[n]; o = owner.get(id(p))
         if o is None: unowned += 1; return False         # no new optimizer holds this parameter (frozen): nothing to carry
+        if src_cls is not None and type(o) is not src_cls:
+            other_opt += 1; return False                 # another optimizer owns it now (shape routing): its state keys differ (Muon "buf" vs AdamW "exp_avg"), so it starts fresh
         o.state[p] = st; return True
     for n, o in info["copied"].items():
         if n not in pid or o not in old: continue
         if n in newset:
-            if mode == "copy": copied += put(n, clone(old[o]))
+            if mode == "copy": copied += put(n, clone(old[o]), old_cls.get(o))
         else:
-            carried += put(n, clone(old[o]))
+            carried += put(n, clone(old[o]), old_cls.get(o))
     if info["kind"] == "upcycle" and mode == "copy":
         for i, (bo, bn) in enumerate(zip(old_model.blocks, new_model.blocks)):
             pre = f"blocks.{i}.mlp_block.sublayer.ffn."; f = bo.mlp_block.sublayer.ffn; m = bn.mlp_block.sublayer.ffn
             sg, su, sd = (old.get(pre + k + ".weight") for k in ("gate_proj", "up_proj", "down_proj"))
             if sg is None: continue
-            for a, s_ in (("shared_gate", sg), ("shared_up", su), ("shared_down", sd)): copied += put(pre + a + ".weight", clone(s_))
+            for a, s_ in (("shared_gate", sg), ("shared_up", su), ("shared_down", sd)): copied += put(pre + a + ".weight", clone(s_), old_cls.get(pre + {"shared_gate": "gate_proj", "shared_up": "up_proj", "shared_down": "down_proj"}[a] + ".weight"))
             if "buf" not in sg: routed_skipped += 3      # the routed experts get no state unless the dense state is a "buf" (Muon-like)
             if "buf" in sg:
                 n_split = f.gate_proj.weight.shape[0] // m.cfg.d_hidden
@@ -118,5 +135,5 @@ def carry_optimizer(old_model, old_opts, new_model, new_opts, info: dict, mode: 
                 E = m.cfg.num_experts
                 for k, j in (("W_gate", 0), ("W_up", 1), ("W_down", 2)):
                     buf = torch.stack([halves[e % n_split][j] * (info["epsilon"] if k == "W_down" else 1.0) for e in range(E)]).to(sg["buf"].dtype)
-                    copied += put(pre + k, {"buf": buf})
-    return {"mode": mode, "carried_unchanged": carried, "copied_to_new": copied, "new_params": len(newset), "routed_skipped": routed_skipped, "unowned": unowned}
+                    copied += put(pre + k, {"buf": buf}, old_cls.get(pre + "gate_proj.weight"))
+    return {"mode": mode, "carried_unchanged": carried, "copied_to_new": copied, "new_params": len(newset), "routed_skipped": routed_skipped, "unowned": unowned, "skipped_other_optimizer": other_opt}
