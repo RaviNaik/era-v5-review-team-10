@@ -18,6 +18,7 @@ from v5.model.model import V5Model, V5Config
 from v5.model.moe import MoEConfig, MoEFFN
 from v5.model.init import upcycle_ffn_to_moe, split_dense_ffn
 
+_DENSE_OF = {"shared_gate": "gate_proj", "shared_up": "up_proj", "shared_down": "down_proj"}   # the shared expert is a clone of the dense FFN: same source parameter
 V4_DEPTH_MAP = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]
 
 
@@ -100,7 +101,9 @@ def _owner_class_by_name(model, opts) -> Dict[str, type]:
 @torch.no_grad()
 def carry_optimizer(old_model, old_opts, new_model, new_opts, info: dict, mode: str = "copy") -> dict:
     """Puts the old optimizer state into the new optimizers by name. Parameters present in both stages (same name, not a depth COPY) keep their state; NEW parameters get
-    a clone of their source's state with mode "copy" and nothing with "reset". Returns counts."""
+    a clone of their source's state with mode "copy" and nothing with "reset".
+    A state is carried only when the NEW owner is the same optimizer class as the OLD owner (a Muon "buf" put into AdamW makes its next step() raise KeyError 'exp_avg');
+    otherwise the parameter starts fresh and is counted in skipped_other_optimizer. Returns counts."""
     if mode not in ("copy", "reset"): raise ValueError("mode copy | reset")
     old = _opt_state_by_name(old_model, old_opts); old_cls = _owner_class_by_name(old_model, old_opts); pid = {n: p for n, p in new_model.named_parameters()}
     newset = set(info["new"]); carried = copied = unowned = routed_skipped = other_opt = 0
@@ -127,7 +130,8 @@ def carry_optimizer(old_model, old_opts, new_model, new_opts, info: dict, mode: 
             pre = f"blocks.{i}.mlp_block.sublayer.ffn."; f = bo.mlp_block.sublayer.ffn; m = bn.mlp_block.sublayer.ffn
             sg, su, sd = (old.get(pre + k + ".weight") for k in ("gate_proj", "up_proj", "down_proj"))
             if sg is None: continue
-            for a, s_ in (("shared_gate", sg), ("shared_up", su), ("shared_down", sd)): copied += put(pre + a + ".weight", clone(s_), old_cls.get(pre + {"shared_gate": "gate_proj", "shared_up": "up_proj", "shared_down": "down_proj"}[a] + ".weight"))
+            for a, s_ in (("shared_gate", sg), ("shared_up", su), ("shared_down", sd)):
+                copied += put(pre + a + ".weight", clone(s_), old_cls.get(pre + _DENSE_OF[a] + ".weight"))
             if "buf" not in sg: routed_skipped += 3      # the routed experts get no state unless the dense state is a "buf" (Muon-like)
             if "buf" in sg:
                 n_split = f.gate_proj.weight.shape[0] // m.cfg.d_hidden
