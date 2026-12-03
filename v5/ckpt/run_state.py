@@ -121,5 +121,7 @@ class SigtermFlag:
 
 def install_sigterm(flag: Optional[SigtermFlag] = None) -> SigtermFlag:
     flag = flag or SigtermFlag()
-    flag.previous = signal.signal(signal.SIGTERM, flag._handler)
+    prev = signal.signal(signal.SIGTERM, flag._handler)
+    if prev != flag._handler:        # a second install with the same flag must not make the flag its own "previous" handler
+        flag.previous = prev
     return flag

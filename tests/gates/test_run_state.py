@@ -134,3 +134,14 @@ def test_install_sigterm_keeps_the_old_handler_and_restore_puts_it_back():
         assert signal.getsignal(signal.SIGTERM) is marker
     finally:
         signal.signal(signal.SIGTERM, old)
+
+
+def test_a_second_install_with_the_same_flag_keeps_the_first_previous_handler():
+    old = signal.getsignal(signal.SIGTERM)
+    marker = lambda s, f: None
+    signal.signal(signal.SIGTERM, marker)
+    try:
+        f = R.install_sigterm(); R.install_sigterm(f)
+        f.restore(); assert signal.getsignal(signal.SIGTERM) is marker
+    finally:
+        signal.signal(signal.SIGTERM, old)
