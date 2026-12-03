@@ -109,3 +109,11 @@ def test_rollback_works_when_the_loader_hands_out_its_live_state():
     except ValueError:
         pass
     assert rs.loader.st["n"] == 5
+
+
+def test_ignore_skips_scheduler_bookkeeping_keys_only():
+    saved = [{"name": "adamw", "lr": 3e-4, "initial_lr": 3e-4}]
+    restored = [{"name": "adamw", "lr": 3e-4}]
+    assert len(R.scalar_gate(saved, restored)) == 1                     # by default the missing key is reported
+    assert R.scalar_gate(saved, restored, ignore=("initial_lr",)) == []
+    assert len(R.scalar_gate(saved, [{"name": "adamw", "lr": 1e-4}], ignore=("initial_lr",))) == 1   # a real change is still seen

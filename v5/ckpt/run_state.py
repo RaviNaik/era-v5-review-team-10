@@ -55,6 +55,8 @@ def optimizer_list(opt) -> list:
 
 def _snap(v):
     """A copy of one group value: tuples and lists become lists at any depth, dicts are copied, tensors become plain numbers."""
+    if v is None or type(v) in (float, int, str, bool):
+        return v
     if isinstance(v, torch.Tensor):
         return v.detach().cpu().tolist()
     if isinstance(v, (tuple, list)):
@@ -66,8 +68,10 @@ def _snap(v):
 
 def _same(a, b) -> bool:
     """Equality for snapshot values: NaN equals NaN, and a list equals a tuple with the same items (a restore may change one into the other)."""
-    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
-        return True
+    if type(a) in (int, str, bool) or a is None:
+        return a == b
+    if isinstance(a, float):
+        return a == b or (isinstance(b, float) and math.isnan(a) and math.isnan(b))
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
@@ -84,13 +88,15 @@ def group_scalars(opt) -> list:
     return out
 
 
-def scalar_gate(before: list, after: list) -> list:
-    """Problems found comparing group_scalars() before a save and after a restore; empty = identical."""
+def scalar_gate(before: list, after: list, ignore=()) -> list:
+    """Problems found comparing group_scalars() before a save and after a restore; empty = identical.
+    `ignore` names group keys that are not optimizer hyperparameters and are restored elsewhere: a torch LR scheduler adds `initial_lr` to every group,
+    and a restore through DCP into a fresh optimizer does not bring it back, so a run that uses torch schedulers passes ignore=("initial_lr",)."""
     problems = []
     if len(before) != len(after):
         return [f"group count {len(before)} vs {len(after)}"]
     for i, (a, b) in enumerate(zip(before, after)):
-        for k in sorted(set(a) | set(b)):
+        for k in sorted((set(a) | set(b)) - set(ignore)):
             if not _same(a.get(k, "<missing>"), b.get(k, "<missing>")):
                 problems.append(f"group {a.get('name', i)} key {k}: saved {a.get(k, '<missing>')} restored {b.get(k, '<missing>')}")
     return problems
